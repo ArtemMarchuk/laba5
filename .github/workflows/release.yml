@@ -59,7 +59,8 @@ jobs:
 
           run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id")"
           jq -e '
-            .path == ".github/workflows/security-ci.yml" and
+            .name == "Security CI" and
+            (.path | startswith(".github/workflows/security-ci.yml")) and
             .event == "push" and
             .head_branch == "main" and
             .status == "completed" and

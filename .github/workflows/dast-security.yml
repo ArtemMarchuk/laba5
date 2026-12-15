@@ -74,6 +74,7 @@ jobs:
             -H 'Content-Type: application/json' \
             -d '{"username":"alice","password":"alice-demo-password"}' \
             http://127.0.0.1:8000/api/login | jq -er '.access_token')"
+          echo "::add-mask::$token"
           cat > .zap/options.prop <<EOF
           replacer.full_list(0).description=OrderAPI test bearer token
           replacer.full_list(0).enabled=true
@@ -124,7 +125,7 @@ jobs:
               -r /zap/wrk/reports/zap-api.html \
               -J /zap/wrk/reports/zap-api.json \
               -w /zap/wrk/reports/zap-api.md \
-              -I -T 10 \
+              -T 10 \
               -z "-configfile /zap/wrk/options.prop" \
               "${args[@]}"
           scan_rc=$?
@@ -139,26 +140,50 @@ jobs:
           echo "scan_status=$scan_status" >> "$GITHUB_OUTPUT"
           echo "ZAP completed with exit code $scan_rc ($scan_status)."
 
-      - name: Redact temporary test token from reports
-        if: always()
+      - name: Sanitize and validate DAST reports
+        id: reports
+        if: always() && steps.scan.outcome == 'success'
         shell: bash
         run: |
           set -euo pipefail
-          if [ -f .zap/options.prop ]; then
-            token="$(sed -n 's/^replacer.full_list(0).replacement=Bearer //p' .zap/options.prop)"
-            if [ -n "$token" ]; then
-              DAST_TOKEN="$token" python3 - <<'PY'
+          sudo chown -R "$(id -u):$(id -g)" reports/dast
+          token="$(sed -n 's/^replacer.full_list(0).replacement=Bearer //p' .zap/options.prop)"
+          test -n "$token"
+          DAST_TOKEN="$token" python3 - <<'PY'
+          import json
           import os
           from pathlib import Path
 
+          root = Path("reports/dast")
           token = os.environ["DAST_TOKEN"]
-          for path in Path("reports/dast").glob("*"):
-              if path.is_file():
-                  text = path.read_text(encoding="utf-8", errors="replace")
-                  path.write_text(text.replace(token, "[REDACTED]"), encoding="utf-8")
+          for name in ("zap-api.html", "zap-api.json", "zap-api.md"):
+              path = root / name
+              if not path.is_file() or path.is_symlink() or not path.stat().st_size:
+                  raise ValueError(f"Missing or invalid report: {name}")
+              content = path.read_text(encoding="utf-8")
+              path.write_text(content.replace(token, "[REDACTED]"), encoding="utf-8")
+              if token in path.read_text(encoding="utf-8"):
+                  raise ValueError("Token redaction failed")
+
+          data = json.loads((root / "zap-api.json").read_text(encoding="utf-8"))
+          sites = data["site"]
+          if not isinstance(sites, list) or not sites:
+              raise ValueError("ZAP report contains no sites")
+          counts = {str(i): 0 for i in range(4)}
+          for site in sites:
+              for alert in site["alerts"]:
+                  risk = str(alert["riskcode"])
+                  if risk not in counts:
+                      raise ValueError("Unexpected ZAP risk code")
+                  counts[risk] += 1
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              for key, risk in (("high", "3"), ("medium", "2"), ("low", "1"), ("info", "0")):
+                  print(f"{key}={counts[risk]}", file=out)
+              total = sum(counts[k] for k in ("1", "2", "3"))
+              print(f"findings={total}", file=out)
+              print("result=" + ("findings" if total else "no findings"), file=out)
           PY
-            fi
-          fi
+          unset token
 
       - name: Add DAST result to GitHub Summary
         if: always()
@@ -166,6 +191,13 @@ jobs:
           SCAN_PROFILE: ${{ steps.profile.outputs.profile }}
           SCAN_STATUS: ${{ steps.scan.outputs.scan_status }}
           SCAN_EXIT_CODE: ${{ steps.scan.outputs.exit_code }}
+          REPORT_RESULT: ${{ steps.reports.outputs.result }}
+          HIGH: ${{ steps.reports.outputs.high }}
+          MEDIUM: ${{ steps.reports.outputs.medium }}
+          LOW: ${{ steps.reports.outputs.low }}
+          INFO: ${{ steps.reports.outputs.info }}
+          FINDINGS: ${{ steps.reports.outputs.findings }}
+          REPORT_OUTCOME: ${{ steps.reports.outcome }}
         run: |
           {
             echo "# OrderAPI — DAST Security Scan"
@@ -173,21 +205,34 @@ jobs:
             echo "- Scanner: OWASP ZAP API Scan"
             echo "- Profile: ${SCAN_PROFILE:-not selected}"
             echo "- Target: \`http://orderapi:8000\` (isolated Docker network)"
-            echo "- Outcome: ${SCAN_STATUS:-not completed}"
+            echo "- Scanner outcome: ${SCAN_STATUS:-not completed}"
+            echo "- Report outcome: ${REPORT_RESULT:-unavailable}"
             echo "- ZAP exit code: ${SCAN_EXIT_CODE:-not available}"
             echo ""
-            echo "Download the \`dast-reports\` artifact to inspect the HTML, JSON and Markdown reports."
+            if [ "$REPORT_OUTCOME" = "success" ]; then
+              echo "| High | Medium | Low | Informational |"
+              echo "|---:|---:|---:|---:|"
+              echo "| $HIGH | $MEDIUM | $LOW | $INFO |"
+              echo ""
+              echo "Non-informational alert records: $FINDINGS (not individual HTTP instances)."
+              echo "Download the dast-reports artifact for HTML, JSON and Markdown reports."
+            else
+              echo "Reports unavailable or failed validation; no artifact published."
+            fi
             echo ""
             echo "DAST findings are currently informational and do not change the CI Security Gate. Business-logic authorization is covered by dedicated Pytest security tests."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload ZAP reports
-        if: always()
+        if: always() && steps.reports.outcome == 'success' && steps.scan.outputs.scan_status != 'error'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: dast-reports
-          path: reports/dast/
-          if-no-files-found: warn
+          path: |
+            reports/dast/zap-api.html
+            reports/dast/zap-api.json
+            reports/dast/zap-api.md
+          if-no-files-found: error
           retention-days: 14
 
       - name: Cleanup DAST environment

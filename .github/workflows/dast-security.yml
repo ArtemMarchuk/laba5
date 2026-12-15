@@ -22,7 +22,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: dast-\${{ github.event.pull_request.number || github.ref || github.run_id }}
+  group: dast-${{ github.event.pull_request.number || github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -86,14 +86,14 @@ jobs:
       - name: Select scan profile
         id: profile
         env:
-          INPUT_SCAN_PROFILE: \${{ inputs.scan_profile }}
+          INPUT_SCAN_PROFILE: ${{ inputs.scan_profile }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             profile="baseline"
           elif [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
             profile="full"
           else
-            profile="\${INPUT_SCAN_PROFILE:-full}"
+            profile="${INPUT_SCAN_PROFILE:-full}"
           fi
           echo "profile=$profile" >> "$GITHUB_OUTPUT"
           echo "Selected DAST profile: $profile"
@@ -101,7 +101,7 @@ jobs:
       - name: Run OWASP ZAP API scan
         id: scan
         env:
-          SCAN_PROFILE: \${{ steps.profile.outputs.profile }}
+          SCAN_PROFILE: ${{ steps.profile.outputs.profile }}
         run: |
           set -euo pipefail
           args=()
@@ -124,7 +124,7 @@ jobs:
               -w /zap/wrk/reports/zap-api.md \
               -I -T 10 \
               -z "-configfile /zap/wrk/options.prop" \
-              "\${args[@]}"
+              "${args[@]}"
           scan_rc=$?
           set -e
 
@@ -140,18 +140,18 @@ jobs:
       - name: Add DAST result to GitHub Summary
         if: always()
         env:
-          SCAN_PROFILE: \${{ steps.profile.outputs.profile }}
-          SCAN_STATUS: \${{ steps.scan.outputs.scan_status }}
-          SCAN_EXIT_CODE: \${{ steps.scan.outputs.exit_code }}
+          SCAN_PROFILE: ${{ steps.profile.outputs.profile }}
+          SCAN_STATUS: ${{ steps.scan.outputs.scan_status }}
+          SCAN_EXIT_CODE: ${{ steps.scan.outputs.exit_code }}
         run: |
           {
             echo "# OrderAPI — DAST Security Scan"
             echo ""
             echo "- Scanner: OWASP ZAP API Scan"
-            echo "- Profile: \${SCAN_PROFILE:-not selected}"
+            echo "- Profile: ${SCAN_PROFILE:-not selected}"
             echo "- Target: \`http://orderapi:8000\` (isolated Docker network)"
-            echo "- Outcome: \${SCAN_STATUS:-not completed}"
-            echo "- ZAP exit code: \${SCAN_EXIT_CODE:-not available}"
+            echo "- Outcome: ${SCAN_STATUS:-not completed}"
+            echo "- ZAP exit code: ${SCAN_EXIT_CODE:-not available}"
             echo ""
             echo "Download the \`dast-reports\` artifact to inspect the HTML, JSON and Markdown reports."
             echo ""

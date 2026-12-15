@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: secure-release-\${{ github.event.workflow_run.id || inputs.ci_run_id || github.run_id }}
+  group: secure-release-${{ github.event.workflow_run.id || inputs.ci_run_id || github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -41,8 +41,8 @@ jobs:
       - name: Resolve and validate source CI run
         id: source
         env:
-          GH_TOKEN: \${{ github.token }}
-          REQUESTED_RUN_ID: \${{ github.event.workflow_run.id || inputs.ci_run_id }}
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_RUN_ID: ${{ github.event.workflow_run.id || inputs.ci_run_id }}
         run: |
           set -euo pipefail
           run_id="$REQUESTED_RUN_ID"
@@ -77,7 +77,7 @@ jobs:
       - name: Checkout exact CI commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: \${{ steps.source.outputs.head_sha }}
+          ref: ${{ steps.source.outputs.head_sha }}
           persist-credentials: false
 
       - name: Download CI security evidence
@@ -85,22 +85,22 @@ jobs:
         with:
           name: security-reports
           path: reports
-          github-token: \${{ github.token }}
-          repository: \${{ github.repository }}
-          run-id: \${{ steps.source.outputs.run_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.source.outputs.run_id }}
 
       - name: Download exact image built and scanned by CI
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: orderapi-image
           path: release-artifact
-          github-token: \${{ github.token }}
-          repository: \${{ github.repository }}
-          run-id: \${{ steps.source.outputs.run_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.source.outputs.run_id }}
 
       - name: Verify image artifact integrity and source commit
         env:
-          SOURCE_SHA: \${{ steps.source.outputs.head_sha }}
+          SOURCE_SHA: ${{ steps.source.outputs.head_sha }}
         run: |
           set -euo pipefail
           test -s release-artifact/image.tar
@@ -128,11 +128,11 @@ jobs:
       - name: Publish verified image to GHCR
         id: publish
         env:
-          GH_TOKEN: \${{ github.token }}
-          SOURCE_SHA: \${{ steps.source.outputs.head_sha }}
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.source.outputs.head_sha }}
         run: |
           set -euo pipefail
-          image="ghcr.io/\${GITHUB_REPOSITORY,,}:$SOURCE_SHA"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$SOURCE_SHA"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker tag orderapi:ci "$image"
           docker push "$image" | tee reports/ghcr-push.log
@@ -145,9 +145,9 @@ jobs:
       - name: Generate release summary and report
         if: always()
         env:
-          SOURCE_RUN_ID: \${{ steps.source.outputs.run_id }}
-          SOURCE_SHA: \${{ steps.source.outputs.head_sha }}
-          PUBLISH_OUTCOME: \${{ steps.publish.outcome }}
+          SOURCE_RUN_ID: ${{ steps.source.outputs.run_id }}
+          SOURCE_SHA: ${{ steps.source.outputs.head_sha }}
+          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
         run: |
           set +e
           if [ -f reports/status.json ]; then

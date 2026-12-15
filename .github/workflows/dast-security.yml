@@ -40,6 +40,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p reports/dast .zap
+          chmod 777 reports/dast
           docker network create dast-net
           docker build --pull -t orderapi:dast .
           docker run -d \
@@ -81,6 +82,7 @@ jobs:
           replacer.full_list(0).regex=false
           replacer.full_list(0).replacement=Bearer $token
           EOF
+          chmod 644 .zap/options.prop
           unset token
 
       - name: Select scan profile
@@ -136,6 +138,27 @@ jobs:
           esac
           echo "scan_status=$scan_status" >> "$GITHUB_OUTPUT"
           echo "ZAP completed with exit code $scan_rc ($scan_status)."
+
+      - name: Redact temporary test token from reports
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f .zap/options.prop ]; then
+            token="$(sed -n 's/^replacer.full_list(0).replacement=Bearer //p' .zap/options.prop)"
+            if [ -n "$token" ]; then
+              DAST_TOKEN="$token" python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          token = os.environ["DAST_TOKEN"]
+          for path in Path("reports/dast").glob("*"):
+              if path.is_file():
+                  text = path.read_text(encoding="utf-8", errors="replace")
+                  path.write_text(text.replace(token, "[REDACTED]"), encoding="utf-8")
+          PY
+            fi
+          fi
 
       - name: Add DAST result to GitHub Summary
         if: always()

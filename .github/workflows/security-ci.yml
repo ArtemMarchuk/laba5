@@ -1,38 +1,79 @@
 name: Security CI
+
 on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
-  workflow_dispatch:
+    branches: ['**']
+
 permissions:
   contents: read
+
+concurrency:
+  group: security-ci-\${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   security-gate:
+    name: security-gate
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+
       - name: Install dependencies in isolated environment
         run: |
           python3 -m venv .venv
-          .venv/bin/python -m pip install -r requirements.txt -r requirements-dev.txt
-      - name: Test gate implementation
+          .venv/bin/python -m pip install --disable-pip-version-check -r requirements.txt -r requirements-dev.txt
+
+      - name: Test gate and report implementation
         run: .venv/bin/python security/test_evaluate.py
-      - name: Collect reports
+
+      - name: Collect tests and security evidence
         run: .venv/bin/python security/collect.py
-      - name: Evaluate policy
+
+      - name: Evaluate CI policy
         run: .venv/bin/python security/evaluate.py
+
+      # The exact image scanned by Trivy is retained for CD. It is not rebuilt in release.yml.
+      - name: Package scanned image for release
+        id: package-image
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          test -s reports/image.tar
+          mkdir -p release-artifact
+          cp reports/image.tar release-artifact/image.tar
+          image_id="$(docker image inspect orderapi:ci --format '{{.Id}}')"
+          archive_sha="$(sha256sum release-artifact/image.tar | awk '{print $1}')"
+          printf '{"source_sha":"%s","image_id":"%s","archive_sha256":"%s","image":"orderapi:ci"}\n' \
+            "$GITHUB_SHA" "$image_id" "$archive_sha" > release-artifact/metadata.json
+          echo "Prepared scanned image $image_id for commit $GITHUB_SHA"
+
       - name: Generate visual security reports
         if: always()
-        run: python3 security/report.py
-      - name: Upload evidence
+        run: python3 security/report.py --reports reports
+
+      - name: Upload security evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: security-reports
-          path: reports/
+          path: |
+            reports/
+            !reports/image.tar
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload exact scanned image for CD
+        if: success() && steps.package-image.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: orderapi-image
+          path: release-artifact/
           if-no-files-found: error
+          compression-level: 0
           retention-days: 7

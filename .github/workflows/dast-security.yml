@@ -1,0 +1,181 @@
+name: DAST Security Scan
+
+on:
+  pull_request:
+    branches: [main]
+
+  schedule:
+    - cron: "0 2 * * 1"
+
+  workflow_dispatch:
+    inputs:
+      scan_profile:
+        description: "Choose the DAST profile"
+        required: true
+        type: choice
+        options:
+          - baseline
+          - full
+        default: full
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dast-\${{ github.event.pull_request.number || github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  zap-api-scan:
+    name: OWASP ZAP API Scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Prepare isolated DAST environment
+        run: |
+          set -euo pipefail
+          mkdir -p reports/dast .zap
+          docker network create dast-net
+          docker build --pull -t orderapi:dast .
+          docker run -d \
+            --name orderapi-dast \
+            --network dast-net \
+            --network-alias orderapi \
+            -p 127.0.0.1:8000:8000 \
+            -e ORDER_DB=/data/orders.sqlite3 \
+            orderapi:dast
+
+      - name: Wait for OrderAPI
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:8000/health >/dev/null; then
+              echo "OrderAPI is ready."
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs orderapi-dast
+          echo "::error::OrderAPI did not become ready."
+          exit 1
+
+      - name: Create temporary DAST test token
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          token="$(curl --fail --silent --show-error \
+            -H 'Content-Type: application/json' \
+            -d '{"username":"alice","password":"alice-demo-password"}' \
+            http://127.0.0.1:8000/api/login | jq -er '.access_token')"
+          cat > .zap/options.prop <<EOF
+          replacer.full_list(0).description=OrderAPI test bearer token
+          replacer.full_list(0).enabled=true
+          replacer.full_list(0).matchtype=REQ_HEADER
+          replacer.full_list(0).matchstr=Authorization
+          replacer.full_list(0).regex=false
+          replacer.full_list(0).replacement=Bearer $token
+          EOF
+          unset token
+
+      - name: Select scan profile
+        id: profile
+        env:
+          INPUT_SCAN_PROFILE: \${{ inputs.scan_profile }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            profile="baseline"
+          elif [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            profile="full"
+          else
+            profile="\${INPUT_SCAN_PROFILE:-full}"
+          fi
+          echo "profile=$profile" >> "$GITHUB_OUTPUT"
+          echo "Selected DAST profile: $profile"
+
+      - name: Run OWASP ZAP API scan
+        id: scan
+        env:
+          SCAN_PROFILE: \${{ steps.profile.outputs.profile }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "$SCAN_PROFILE" = "baseline" ]; then
+            args+=(-S)
+          fi
+
+          set +e
+          docker run --rm \
+            --network dast-net \
+            -v "$PWD/openapi.yaml:/zap/wrk/openapi.yaml:ro" \
+            -v "$PWD/reports/dast:/zap/wrk/reports:rw" \
+            -v "$PWD/.zap/options.prop:/zap/wrk/options.prop:ro" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-api-scan.py \
+              -t /zap/wrk/openapi.yaml \
+              -f openapi \
+              -r /zap/wrk/reports/zap-api.html \
+              -J /zap/wrk/reports/zap-api.json \
+              -w /zap/wrk/reports/zap-api.md \
+              -I -T 10 \
+              -z "-configfile /zap/wrk/options.prop" \
+              "\${args[@]}"
+          scan_rc=$?
+          set -e
+
+          echo "exit_code=$scan_rc" >> "$GITHUB_OUTPUT"
+          case "$scan_rc" in
+            0) scan_status="completed" ;;
+            1|2) scan_status="findings" ;;
+            *) scan_status="error" ;;
+          esac
+          echo "scan_status=$scan_status" >> "$GITHUB_OUTPUT"
+          echo "ZAP completed with exit code $scan_rc ($scan_status)."
+
+      - name: Add DAST result to GitHub Summary
+        if: always()
+        env:
+          SCAN_PROFILE: \${{ steps.profile.outputs.profile }}
+          SCAN_STATUS: \${{ steps.scan.outputs.scan_status }}
+          SCAN_EXIT_CODE: \${{ steps.scan.outputs.exit_code }}
+        run: |
+          {
+            echo "# OrderAPI — DAST Security Scan"
+            echo ""
+            echo "- Scanner: OWASP ZAP API Scan"
+            echo "- Profile: \${SCAN_PROFILE:-not selected}"
+            echo "- Target: \`http://orderapi:8000\` (isolated Docker network)"
+            echo "- Outcome: \${SCAN_STATUS:-not completed}"
+            echo "- ZAP exit code: \${SCAN_EXIT_CODE:-not available}"
+            echo ""
+            echo "Download the \`dast-reports\` artifact to inspect the HTML, JSON and Markdown reports."
+            echo ""
+            echo "DAST findings are currently informational and do not change the CI Security Gate. Business-logic authorization is covered by dedicated Pytest security tests."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ZAP reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: dast-reports
+          path: reports/dast/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Cleanup DAST environment
+        if: always()
+        run: |
+          docker rm -f orderapi-dast >/dev/null 2>&1 || true
+          docker network rm dast-net >/dev/null 2>&1 || true
+          rm -f .zap/options.prop
+
+      - name: Fail only when the scanner could not complete
+        if: steps.scan.outputs.scan_status == 'error'
+        run: |
+          echo "::error::OWASP ZAP could not complete the scan. Inspect the workflow logs."
+          exit 1

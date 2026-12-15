@@ -50,10 +50,22 @@ def status_for(status, key):
 
 
 def gate_label(gate):
-    if gate.get('allowed') is True:
-        return 'PASSED', 'passed'
+    """Keep report-only findings distinct from an enforced release decision."""
     if gate.get('allowed') is False:
+        if gate.get('errors'):
+            return 'BLOCKED — CHECK ERROR', 'error'
+        if gate.get('findings'):
+            return 'BLOCKED — POLICY FINDINGS', 'error'
         return 'BLOCKED', 'error'
+    if gate.get('allowed') is True:
+        mode = gate.get('mode')
+        if mode == 'report-only':
+            if gate.get('findings'):
+                return 'REPORT ONLY — FINDINGS PRESENT', 'findings'
+            return 'REPORT ONLY — NO FINDINGS', 'report-only'
+        if mode == 'enforce':
+            return 'PASSED', 'passed'
+        return 'ALLOWED — MODE UNKNOWN', 'missing'
     return 'NOT EVALUATED', 'missing'
 
 
@@ -131,7 +143,7 @@ CSS = '''
 main{max-width:1280px;margin:auto;padding:30px 24px 60px}h1{font-size:32px;margin:0}h2{font-size:20px;margin:0 0 12px}p{margin:8px 0}.muted,small{color:var(--muted)}
 header,.panel,details{background:white;border:1px solid var(--line);border-radius:12px;padding:20px;margin:0 0 16px}header{border-top:5px solid #315d94}
 .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin:16px 0}.metric{background:white;border:1px solid var(--line);border-radius:10px;padding:15px}.metric b{display:block;font-size:30px}
-.passed{color:#166534}.findings{color:#925000}.error{color:#b42318}.missing{color:#52647a}.pill{display:inline-block;font-weight:700;font-size:12px;border:1px solid currentColor;border-radius:6px;padding:3px 8px;white-space:nowrap}
+.passed{color:#166534}.findings{color:#925000}.report-only{color:#24548c}.error{color:#b42318}.missing{color:#52647a}.pill{display:inline-block;font-weight:700;font-size:12px;border:1px solid currentColor;border-radius:6px;padding:3px 8px;white-space:nowrap}
 nav{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0}nav a{padding:7px 12px;background:white;border:1px solid var(--line);border-radius:6px}a{color:#24548c;text-decoration:none}a:hover{text-decoration:underline}
 .table-wrap{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left}th,td{padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}th{background:#f2f5f9;font-size:12px;text-transform:uppercase;letter-spacing:.03em}td{white-space:pre-wrap;min-width:75px}td:last-child{max-width:500px}tbody tr:hover{background:#f8fafc}
 summary{cursor:pointer;font-weight:650;font-size:16px}summary .pill{margin-left:12px}details[open] summary{margin-bottom:15px}input{width:100%;max-width:420px;padding:10px;border:1px solid #a8b6c8;border-radius:6px;font:inherit}button{font:inherit;background:white;border:1px solid #a8b6c8;border-radius:6px;padding:8px 12px;cursor:pointer}footer{font-size:13px;color:var(--muted)}
@@ -195,6 +207,7 @@ def render_summary(status, gate):
     states = [status_for(status, k) for k, *_ in CHECKS]
     symbols = {'passed': '✅ Passed', 'findings': '⚠️ Findings', 'error': '❌ Error', 'missing': '➖ Missing'}
     lines = ['# OrderAPI — Security Report', '', f'**Security Gate: {decision}** · Mode: `{mode}`', '',
+             '> Report-only records findings without blocking CI; it does not mean the application is release-ready.', '',
              '| Passed | Findings | Errors | Missing |', '|---:|---:|---:|---:|',
              '| ' + ' | '.join(str(states.count(s)) for s in STATES) + ' |', '',
              '| Check | Tool | Outcome | Exit code |', '|---|---|---|---:|']

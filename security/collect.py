@@ -82,7 +82,7 @@ def main():
     else:
         for name in ('image', 'sbom'):
             RESULTS[name] = {'status': 'error', 'detail': 'Build failed'}
-    (R / 'image.tar').unlink(missing_ok=True)
+    # Keep reports/image.tar: CI uploads this exact scanned image for CD promotion.
     (R / 'status.json').write_text(json.dumps(RESULTS, indent=2))
 
 

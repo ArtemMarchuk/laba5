@@ -53,6 +53,23 @@ jobs:
             "$GITHUB_SHA" "$image_id" "$archive_sha" > release-artifact/metadata.json
           echo "Prepared scanned image $image_id for commit $GITHUB_SHA"
 
+      - name: Generate native scanner HTML reports
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -s reports/sast.json ]; then
+            .venv/bin/python -m bandit -r app -f html -o reports/sast.html --exit-zero || echo "::warning::Bandit HTML report failed"
+          fi
+          for name in configuration image; do
+            if [ -s "reports/$name.json" ]; then
+              docker run --rm -v "$PWD/reports:/reports" \
+                ghcr.io/aquasecurity/trivy:0.76.2 convert \
+                --format template --template "@/usr/local/share/trivy/templates/html.tpl" \
+                --output "/reports/$name.html" "/reports/$name.json" \
+                || echo "::warning::Trivy HTML conversion failed for $name"
+            fi
+          done
+
       - name: Generate visual security reports
         if: always()
         run: python3 security/report.py --reports reports

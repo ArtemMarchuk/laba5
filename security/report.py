@@ -171,6 +171,54 @@ for (const link of document.querySelectorAll('a[data-section]')) {
 '''
 
 
+def result_text(root, key, state):
+    if state in ('error', 'missing'):
+        return 'Check error' if state == 'error' else 'Not available'
+    if key in ('build', 'export'):
+        return 'Image built' if key == 'build' else 'Image exported'
+    if key == 'secrets' and state == 'passed' and not (root / 'secrets.json').exists():
+        return '0 matches'
+    def severity(rows, field):
+        counts = {level: 0 for level in ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN')}
+        for row in rows:
+            level = str(row.get(field, 'UNKNOWN')).upper()
+            counts[level if level in counts else 'UNKNOWN'] += 1
+        return ', '.join(f'{n} {level.title()}' for level, n in counts.items() if n) or '0 findings'
+    try:
+        filename = next(f for k, _, _, f in CHECKS if k == key)
+        if key in ('functional', 'authorization'):
+            cases = list(ET.parse(root / filename).getroot().iter('testcase'))
+            if not cases:
+                return 'No test records'
+            failed = sum(c.find('failure') is not None for c in cases)
+            errors = sum(c.find('error') is not None for c in cases)
+            skipped = sum(c.find('skipped') is not None for c in cases)
+            return f'{len(cases)-failed-errors-skipped}/{len(cases)} passed; {failed} failed; {errors} errors; {skipped} skipped'
+        data = read_json(root / filename)
+        if key == 'sast':
+            return severity(data['results'], 'issue_severity')
+        if key == 'secrets':
+            if not isinstance(data, list):
+                raise ValueError('Invalid secret report')
+            return f'{len(data)} matches'
+        if key == 'sca':
+            rows = [(d.get('name'), v['id']) for d in data['dependencies'] for v in d['vulns']]
+            return f'{len(rows)} package-advisory findings; {len(set(v for _, v in rows))} unique advisories'
+        if key in ('image', 'configuration'):
+            field = 'Vulnerabilities' if key == 'image' else 'Misconfigurations'
+            rows = [v for result in (data['Results'] or []) for v in (result.get(field) or [])]
+            result = severity(rows, 'Severity')
+            if key == 'image':
+                ids = {v['VulnerabilityID'] for v in rows}
+                result += f'; {len(rows)} package findings / {len(ids)} unique advisory IDs'
+            return result
+        if key == 'sbom':
+            return f'{len(data["components"])} components'
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, ET.ParseError):
+        return 'Evidence unavailable or invalid'
+    return 'Not available'
+
+
 def render_html(root, status, gate):
     states = {k: status_for(status, k) for k, *_ in CHECKS}
     decision, color = gate_label(gate)
@@ -185,7 +233,7 @@ def render_html(root, status, gate):
         entry = status.get(key, {})
         code = entry.get('exit_code', '—') if isinstance(entry, dict) else '—'
         pill = f'<span class="pill {state}">{state.upper()}</span>'
-        overview.append(f'<tr><td><a href="#{key}" data-section="{key}">{esc(label)}</a></td><td>{esc(tool)}</td><td>{pill}</td><td>{esc(code)}</td></tr>')
+        overview.append(f'<tr><td><a href="#{key}" data-section="{key}">{esc(label)}</a></td><td>{esc(tool)}</td><td>{pill}</td><td>{esc(result_text(root, key, state))}</td></tr>')
         nav.append(f'<a href="#{key}" data-section="{key}">{esc(label)}</a>')
         content = detail(root, key, filename, state)
         sections.append(f'<details id="{key}"{" open" if state in ("findings", "error", "missing") else ""}><summary>{esc(label)} · {esc(tool)} {pill}</summary><p class="muted">Evidence: {esc(filename)}</p>{content}</details>')
@@ -195,12 +243,12 @@ def render_html(root, status, gate):
 <title>OrderAPI — Security Report</title><style>{CSS}</style></head><body><main>
 <header><small>DEVSECOPS LAB / SECURITY EVIDENCE</small><h1>OrderAPI — Security Report</h1><p class="muted">{esc(context)}</p><p>Security Gate: <span class="pill {color}">{decision}</span> · Mode: {esc(mode)}</p>
 <p>Policy findings: {esc(joined(gate.get('findings')) or '—')}<br>Policy errors: {esc(joined(gate.get('errors')) or '—')}</p></header>
-<div class="metrics">{cards}</div><section class="panel"><h2>Check overview</h2><div class="table-wrap"><table><thead><tr><th>Check</th><th>Tool</th><th>Outcome</th><th>Exit code</th></tr></thead><tbody>{''.join(overview)}</tbody></table></div></section>
+<div class="metrics">{cards}</div><section class="panel"><h2>Check overview</h2><div class="table-wrap"><table><thead><tr><th>Check</th><th>Tool</th><th>Outcome</th><th>Results</th></tr></thead><tbody>{''.join(overview)}</tbody></table></div></section>
 <section class="panel"><h2>Detailed evidence</h2><p class="muted">Select a check or search the detail tables. Counts above refer to checks, not individual vulnerabilities.</p><div class="controls"><label for="filter">Filter details</label><br><input id="filter" type="search" placeholder="CVE, package, rule or test name"> <button type="button" data-expand="true">Expand all</button> <button type="button" data-expand="false">Collapse all</button></div><nav>{''.join(nav)}</nav></section>
 {''.join(sections)}<footer>Reporting only; the original policy decision is not recomputed. Trivy: HIGH/CRITICAL; image scanning ignores unfixed CVEs. Gitleaks: app snapshot, not Git history. SBOM is an inventory, not a security certificate. Gate status does not establish that image publication succeeded.</footer></main><script>{JS}</script></body></html>'''
 
 
-def render_summary(status, gate):
+def render_summary(status, gate, root=Path('reports')):
     decision, _ = gate_label(gate)
     mode = gate.get('mode')
     mode = mode if mode in ('enforce', 'report-only') else 'unknown'
@@ -210,13 +258,13 @@ def render_summary(status, gate):
              '> Report-only records findings without blocking CI; it does not mean the application is release-ready.', '',
              '| Passed | Findings | Errors | Missing |', '|---:|---:|---:|---:|',
              '| ' + ' | '.join(str(states.count(s)) for s in STATES) + ' |', '',
-             '| Check | Tool | Outcome | Exit code |', '|---|---|---|---:|']
+             '| Check | Tool | Outcome | Results |', '|---|---|---|---|']
     for key, label, tool, _ in CHECKS:
         entry = status.get(key, {})
         code = entry.get('exit_code') if isinstance(entry, dict) else None
-        lines.append(f'| {label} | {tool} | {symbols[status_for(status, key)]} | {code if type(code) is int else "—"} |')
-    lines += ['', 'Counts refer to checks, not individual vulnerabilities. Gate decision is read from `gate.json`.',
-              'Download **security-reports** from this workflow run and open `security-report.html` for detailed findings and SBOM.',
+        lines.append(f'| {label} | {tool} | {symbols[status_for(status, key)]} | {result_text(root, key, status_for(status, key))} |')
+    lines += ['', 'Top counters refer to checks; row results count scanner records, not necessarily distinct vulnerabilities. Trivy is filtered to High/Critical (image: fixable only). Gate decision is read from `gate.json`.',
+              'Download **security-reports** (or **release-evidence** for CD). Native visual reports, when available: `sast.html`, `configuration.html`, `image.html`. For the combined offline view open `security-report.html` for detailed findings and SBOM.',
               'Gate status does not establish that image publication succeeded.', '']
     return '\n'.join(lines)
 
@@ -229,7 +277,7 @@ def main():
     root.mkdir(parents=True, exist_ok=True)
     status = read_object(root / 'status.json')
     gate = read_object(root / 'gate.json')
-    summary = render_summary(status, gate)
+    summary = render_summary(status, gate, root)
     (root / 'security-report.html').write_text(render_html(root, status, gate), encoding='utf-8')
     (root / 'summary.md').write_text(summary, encoding='utf-8')
     if os.environ.get('GITHUB_STEP_SUMMARY'):

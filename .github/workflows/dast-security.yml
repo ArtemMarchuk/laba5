@@ -17,12 +17,16 @@ on:
           - baseline
           - full
         default: full
+      audit_only:
+        description: "Educational audit: report findings without blocking"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: dast-${{ github.event.pull_request.number || github.ref || github.run_id }}
+  group: dast-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -145,7 +149,7 @@ jobs:
 
       - name: Sanitize and validate DAST reports
         id: reports
-        if: always() && steps.scan.outcome == 'success'
+        if: always() && steps.scan.outcome == 'success' && steps.scan.outputs.scan_status != 'error'
         shell: bash
         run: |
           set -euo pipefail
@@ -191,7 +195,9 @@ jobs:
       - name: Evaluate DAST security policy
         id: gate
         if: steps.reports.outcome == 'success' && steps.scan.outputs.scan_status != 'error'
-        run: python3 security/evaluate_dast.py
+        env:
+          GATE_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.audit_only && 'report-only' || 'enforce' }}
+        run: python3 security/evaluate_dast.py --mode "$GATE_MODE"
 
       - name: Add DAST result to GitHub Summary
         if: always()
@@ -236,7 +242,7 @@ jobs:
               echo "DAST Security Gate: NOT EVALUATED"
             fi
             echo ""
-            echo "Baseline is passive; Full is active. DAST policy is separate from the CI gate and does not yet gate image publication. Business-logic authorization is covered by Pytest."
+            echo "Baseline is passive; Full is active. This standalone scan does not publish images; Secure Release performs a separate enforced Full scan of the exact CI image. Business-logic authorization is covered by Pytest."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload ZAP reports

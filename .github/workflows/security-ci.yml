@@ -1,16 +1,18 @@
 name: Security CI
+run-name: ${{ github.event_name == 'workflow_dispatch' && 'Security Audit (report-only)' || 'Security CI (enforce)' }}
 
 on:
   pull_request:
     branches: [main]
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: security-ci-${{ github.event.pull_request.number || github.ref }}
+  group: security-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -36,7 +38,9 @@ jobs:
         run: .venv/bin/python security/collect.py
 
       - name: Evaluate CI policy
-        run: .venv/bin/python security/evaluate.py
+        env:
+          GATE_MODE: ${{ github.event_name == 'workflow_dispatch' && 'report-only' || 'enforce' }}
+        run: .venv/bin/python security/evaluate.py --mode "$GATE_MODE"
 
       # The exact image scanned by Trivy is retained for CD. It is not rebuilt in release.yml.
       - name: Package scanned image for release

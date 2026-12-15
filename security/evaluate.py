@@ -4,8 +4,7 @@ import json
 from pathlib import Path
 
 
-def evaluate(policy, results, enforce=False):
-    mode = 'enforce' if enforce else policy['mode']
+def evaluate(policy, results, mode='enforce'):
     if mode not in {'enforce', 'report-only'}:
         raise ValueError('Invalid gate mode')
     required = policy['required_checks']
@@ -18,10 +17,10 @@ def evaluate(policy, results, enforce=False):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--enforce', action='store_true')
+    parser.add_argument('--mode', choices=('enforce', 'report-only'), default='enforce')
     args = parser.parse_args()
     result = evaluate(json.loads(Path('security/policy.json').read_text()),
-                      json.loads(Path('reports/status.json').read_text()), args.enforce)
+                      json.loads(Path('reports/status.json').read_text()), args.mode)
     Path('reports/gate.json').write_text(json.dumps(result, indent=2))
     print(json.dumps(result, indent=2))
     return 0 if result['allowed'] else 1

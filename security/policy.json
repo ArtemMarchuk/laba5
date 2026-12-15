@@ -1,5 +1,4 @@
 {
-  "mode": "report-only",
   "required_checks": [
     "functional",
     "authorization",

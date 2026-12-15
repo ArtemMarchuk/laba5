@@ -1,5 +1,5 @@
 {
-  "mode": "report-only",
+  "mode": "enforce",
   "required_checks": [
     "functional",
     "authorization",

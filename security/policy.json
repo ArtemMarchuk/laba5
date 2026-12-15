@@ -1,0 +1,14 @@
+{
+  "mode": "report-only",
+  "required_checks": [
+    "functional",
+    "authorization",
+    "sast",
+    "secrets",
+    "sca",
+    "build",
+    "image",
+    "configuration",
+    "sbom"
+  ]
+}

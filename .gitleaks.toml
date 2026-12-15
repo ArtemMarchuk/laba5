@@ -1,0 +1,8 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "orderapi-synthetic-secret"
+description = "Synthetic OrderAPI integration key"
+regex = '''orderlab_demo_[A-Za-z0-9]{20,}'''
+keywords = ["orderlab_demo_"]

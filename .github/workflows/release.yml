@@ -32,7 +32,7 @@ jobs:
         github.event.workflow_run.head_branch == 'main'
       )
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 65
     permissions:
       actions: read
       contents: read
@@ -111,11 +111,11 @@ jobs:
           echo "$expected_sha  release-artifact/image.tar" | sha256sum --check -
           echo "Image archive belongs to source commit $SOURCE_SHA and its checksum matches."
 
-      # Re-evaluate the CI evidence under strict release policy. No scanners are rerun here.
+      # Re-evaluate CI evidence; DAST will scan the exact loaded image before publishing.
       - name: Enforce release policy
         run: |
           python3 security/test_evaluate.py
-          python3 security/evaluate.py --enforce
+          python3 security/evaluate.py --mode enforce
 
       - name: Load and verify the exact scanned image
         run: |
@@ -126,8 +126,227 @@ jobs:
           test "$actual_id" = "$expected_id"
           echo "Verified Docker image ID: $actual_id"
 
+      - name: Test DAST gate implementation
+        run: python3 security/test_evaluate_dast.py
+
+      - name: Prepare isolated DAST environment
+        run: |
+          set -euo pipefail
+          mkdir -p reports/dast .zap
+          chmod 777 reports/dast
+          docker network create dast-net
+          docker run -d \
+            --name orderapi-dast \
+            --network dast-net \
+            --network-alias orderapi \
+            -p 127.0.0.1:8000:8000 \
+            -e ORDER_DB=/data/orders.sqlite3 \
+            orderapi:ci
+
+      - name: Wait for OrderAPI
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:8000/health >/dev/null; then
+              echo "OrderAPI is ready."
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs orderapi-dast
+          echo "::error::OrderAPI did not become ready."
+          exit 1
+
+      - name: Create temporary DAST test token
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          token="$(curl --fail --silent --show-error \
+            -H 'Content-Type: application/json' \
+            -d '{"username":"alice","password":"alice-demo-password"}' \
+            http://127.0.0.1:8000/api/login | jq -er '.access_token')"
+          echo "::add-mask::$token"
+          cat > .zap/options.prop <<EOF
+          replacer.full_list(0).description=OrderAPI test bearer token
+          replacer.full_list(0).enabled=true
+          replacer.full_list(0).matchtype=REQ_HEADER
+          replacer.full_list(0).matchstr=Authorization
+          replacer.full_list(0).regex=false
+          replacer.full_list(0).replacement=Bearer $token
+          EOF
+          chmod 644 .zap/options.prop
+          unset token
+
+      - name: Select release scan profile
+        id: profile
+        run: echo 'profile=full' >> "$GITHUB_OUTPUT"
+
+      - name: Run OWASP ZAP API scan
+        id: scan
+        env:
+          SCAN_PROFILE: ${{ steps.profile.outputs.profile }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "$SCAN_PROFILE" = "baseline" ]; then
+            args+=(-S)
+          fi
+
+          set +e
+          docker run --rm \
+            --network dast-net \
+            -v "$PWD/openapi.yaml:/zap/wrk/openapi.yaml:ro" \
+            -v "$PWD/reports/dast:/zap/wrk/reports:rw" \
+            -v "$PWD/.zap/options.prop:/zap/wrk/options.prop:ro" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-api-scan.py \
+              -t /zap/wrk/openapi.yaml \
+              -f openapi \
+              -r /zap/wrk/reports/zap-api.html \
+              -J /zap/wrk/reports/zap-api.json \
+              -w /zap/wrk/reports/zap-api.md \
+              -T 10 \
+              -z "-configfile /zap/wrk/options.prop" \
+              "${args[@]}"
+          scan_rc=$?
+          set -e
+
+          echo "exit_code=$scan_rc" >> "$GITHUB_OUTPUT"
+          case "$scan_rc" in
+            0) scan_status="completed" ;;
+            1|2) scan_status="findings" ;;
+            *) scan_status="error" ;;
+          esac
+          echo "scan_status=$scan_status" >> "$GITHUB_OUTPUT"
+          echo "ZAP completed with exit code $scan_rc ($scan_status)."
+
+      - name: Sanitize and validate DAST reports
+        id: reports
+        if: always() && steps.scan.outcome == 'success' && steps.scan.outputs.scan_status != 'error'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo chown -R "$(id -u):$(id -g)" reports/dast
+          token="$(sed -n 's/^replacer.full_list(0).replacement=Bearer //p' .zap/options.prop)"
+          test -n "$token"
+          DAST_TOKEN="$token" python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path("reports/dast")
+          token = os.environ["DAST_TOKEN"]
+          for name in ("zap-api.html", "zap-api.json", "zap-api.md"):
+              path = root / name
+              if not path.is_file() or path.is_symlink() or not path.stat().st_size:
+                  raise ValueError(f"Missing or invalid report: {name}")
+              content = path.read_text(encoding="utf-8")
+              path.write_text(content.replace(token, "[REDACTED]"), encoding="utf-8")
+              if token in path.read_text(encoding="utf-8"):
+                  raise ValueError("Token redaction failed")
+
+          data = json.loads((root / "zap-api.json").read_text(encoding="utf-8"))
+          sites = data["site"]
+          if not isinstance(sites, list) or not sites:
+              raise ValueError("ZAP report contains no sites")
+          counts = {str(i): 0 for i in range(4)}
+          for site in sites:
+              for alert in site["alerts"]:
+                  risk = str(alert["riskcode"])
+                  if risk not in counts:
+                      raise ValueError("Unexpected ZAP risk code")
+                  counts[risk] += 1
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              for key, risk in (("high", "3"), ("medium", "2"), ("low", "1"), ("info", "0")):
+                  print(f"{key}={counts[risk]}", file=out)
+              total = sum(counts[k] for k in ("1", "2", "3"))
+              print(f"findings={total}", file=out)
+              print("result=" + ("findings" if total else "no findings"), file=out)
+          PY
+          unset token
+
+      - name: Evaluate DAST security policy
+        id: gate
+        if: steps.reports.outcome == 'success' && steps.scan.outputs.scan_status != 'error'
+        run: python3 security/evaluate_dast.py --mode enforce
+
+      - name: Add DAST result to GitHub Summary
+        if: always()
+        env:
+          SCAN_PROFILE: ${{ steps.profile.outputs.profile }}
+          SCAN_STATUS: ${{ steps.scan.outputs.scan_status }}
+          SCAN_EXIT_CODE: ${{ steps.scan.outputs.exit_code }}
+          REPORT_RESULT: ${{ steps.reports.outputs.result }}
+          HIGH: ${{ steps.reports.outputs.high }}
+          MEDIUM: ${{ steps.reports.outputs.medium }}
+          LOW: ${{ steps.reports.outputs.low }}
+          INFO: ${{ steps.reports.outputs.info }}
+          FINDINGS: ${{ steps.reports.outputs.findings }}
+          REPORT_OUTCOME: ${{ steps.reports.outcome }}
+        run: |
+          {
+            echo "# OrderAPI — DAST Security Scan"
+            echo ""
+            echo "- Scanner: OWASP ZAP API Scan"
+            echo "- Profile: ${SCAN_PROFILE:-not selected}"
+            echo "- Target: \`http://orderapi:8000\` (isolated Docker network)"
+            echo "- Scanner outcome: ${SCAN_STATUS:-not completed}"
+            echo "- Report outcome: ${REPORT_RESULT:-unavailable}"
+            echo "- ZAP exit code: ${SCAN_EXIT_CODE:-not available}"
+            echo ""
+            if [ "$REPORT_OUTCOME" = "success" ]; then
+              echo "| High | Medium | Low | Informational |"
+              echo "|---:|---:|---:|---:|"
+              echo "| $HIGH | $MEDIUM | $LOW | $INFO |"
+              echo ""
+              echo "Non-informational alert records: $FINDINGS (not individual HTTP instances)."
+              echo "Download the release-dast-reports artifact for HTML, JSON and Markdown reports."
+            else
+              echo "Reports unavailable or failed validation; no artifact published."
+            fi
+            echo ""
+            if [ -s reports/dast/dast-gate.json ]; then
+              echo "## DAST Security Gate"
+              echo ""
+              jq -r '"- Mode: " + (.mode // "unknown"), "- Blocking risks: " + ((.block_on // []) | join(", ")), "- Policy findings: " + ((.policy_findings // 0) | tostring), "- Decision: " + (if .allowed then "ALLOWED" else "BLOCKED" end)' reports/dast/dast-gate.json
+            else
+              echo "DAST Security Gate: NOT EVALUATED"
+            fi
+            echo ""
+            echo "Baseline is passive; Full is active. Full scan of the exact loaded CI image; High or Medium blocks publication. Business-logic authorization is covered by Pytest."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ZAP reports
+        if: always() && steps.reports.outcome == 'success' && steps.scan.outputs.scan_status != 'error'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-dast-reports
+          path: |
+            reports/dast/zap-api.html
+            reports/dast/zap-api.json
+            reports/dast/zap-api.md
+            reports/dast/dast-gate.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Cleanup DAST environment
+        if: always()
+        run: |
+          docker rm -f orderapi-dast >/dev/null 2>&1 || true
+          docker network rm dast-net >/dev/null 2>&1 || true
+          rm -f .zap/options.prop
+
+      - name: Require successful release DAST gate
+        if: steps.gate.outcome != 'success'
+        # Default success() also preserves any earlier step failure.
+        run: |
+          echo "::error::Release DAST did not pass. Inspect the workflow logs."
+          exit 1
+
       - name: Publish verified image to GHCR
         id: publish
+        if: success() && steps.gate.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ steps.source.outputs.head_sha }}
@@ -161,7 +380,8 @@ jobs:
             echo "- Source Security CI run: \`$SOURCE_RUN_ID\`"
             echo "- Source commit: \`$SOURCE_SHA\`"
             echo "- Image publication step: \`$PUBLISH_OUTCOME\`"
-            echo "- The release workflow promotes the exact image artifact produced and scanned by CI; it does not rebuild the application."
+            echo "- The release workflow promotes the exact CI image only after enforced Full DAST; it does not rebuild the application."
+            echo "- See release-dast-reports for sanitized DAST evidence, if available."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload release evidence
@@ -169,6 +389,8 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: release-evidence
-          path: reports/
+          path: |
+            reports/
+            !reports/dast/**
           if-no-files-found: warn
           retention-days: 14

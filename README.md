@@ -42,8 +42,8 @@ python -m pytest -q tests/test_security.py
 ### CI — Security CI
 
 Запускається автоматично:
-- на кожен push у гілки репозиторію;
-- на створення та оновлення Pull Request до `main`.
+- на push у `main` та створення/оновлення Pull Request до `main` — Enforcement;
+- вручну (Run workflow) — навчальний Security Audit у режимі Report Only. Ручний запуск не створює реліз.
 
 Виконує функціональні й security-тести, Bandit, Gitleaks, pip-audit, Trivy Configuration, Docker Build, Trivy Image Scan та SBOM Generation. Результати зберігаються в artifact `security-reports`.
 
@@ -56,10 +56,11 @@ python -m pytest -q tests/test_security.py
 CD:
 1. Завантажує звіти та Docker image з конкретного запуску CI.
 2. Перевіряє commit SHA, SHA-256 архіву та Docker image ID.
-3. Повторно оцінює зібрані результати в режимі Enforcement (сканери повторно не запускаються).
-4. Публікує той самий перевірений образ у `ghcr.io/OWNER/REPOSITORY:COMMIT_SHA`.
+3. Повторно оцінює CI-результати в режимі Enforcement.
+4. Запускає саме завантажений образ у тимчасовому середовищі та виконує Full DAST з Enforcement (HIGH/MEDIUM блокують публікацію).
+5. Публікує той самий перевірений образ у `ghcr.io/OWNER/REPOSITORY:COMMIT_SHA`.
 
-CD не перебудовує застосунок. Принцип: **Build once, scan once, promote the same artifact**.
+CD не перебудовує застосунок. Принцип: **Build once, verify and promote the same artifact**.
 
 Ручний запуск: **Actions → Secure Release → Run workflow**. Поле `ci_run_id` можна залишити порожнім — тоді буде обрано останній успішний запуск Security CI для push у `main`. За потреби можна вказати конкретний ID запуску.
 
@@ -75,14 +76,16 @@ CD не перебудовує застосунок. Принцип: **Build onc
 
 DAST запускає OrderAPI в ізольованій Docker network, створює тимчасовий токен тестового користувача Alice та передає його ZAP через тимчасову конфігурацію Replacer. Токен не зберігається в репозиторії або звітах.
 
-HTML, JSON та Markdown звіти завантажуються як artifact `dast-reports`. Зараз DAST є інформаційним workflow і не змінює CI Security Gate. ZAP не замінює Pytest-перевірки BOLA: для підтвердження контролю власника замовлення використовуються окремі security-тести.
+HTML, JSON та Markdown звіти завантажуються як artifact `dast-reports`. DAST застосовує Enforcement для PR, scheduled та ручних запусків за замовчуванням. Лише явно вибраний `audit_only` у ручному запуску дозволяє інформаційний аудит. HIGH/MEDIUM блокують gate; LOW/INFO не блокують. Full DAST у CD завжди використовує Enforcement. ZAP не замінює Pytest-перевірки BOLA: для підтвердження контролю власника замовлення використовуються окремі security-тести.
 
 ### Security Gate та Branch Protection
 
-1. У початковому навчальному стані `security/policy.json` використовує `report-only`: findings відображаються, але не блокують CI; помилки інструментів і функціональні тести блокують.
-2. Для Enforcement змініть `mode` на `enforce`.
-3. У Settings → Rules → Rulesets (або Branch protection) зробіть check `security-gate` обов'язковим для Pull Request до `main`.
-4. Не вимикайте та не послаблюйте політику лише для того, щоб отримати зелений результат.
+1. Запустіть Security CI вручну для первинного аудиту. Findings відображаються, але не блокують аудит; помилки інструментів і функціональні тести блокують.
+2. Створіть гілку та Pull Request до `main`: CI і DAST автоматично використовують Enforcement. Не потрібно змінювати policy.json.
+3. У Settings → Rules → Rulesets зробіть `security-gate` та `OWASP ZAP API Scan` обов'язковими для PR.
+4. Усуньте блокуючі findings, повторіть перевірки та виконайте Merge. Не послаблюйте політику.
+5. CD виконує Full DAST та публікує образ тільки після успішного проходження всіх gates.
+
 
 ## 4. Політика та обмеження
 
@@ -101,7 +104,8 @@ HTML, JSON та Markdown звіти завантажуються як artifact `
 - `security-reports` — HTML/Markdown summary, JSON/XML звіти сканерів та SBOM;
 - `orderapi-image` — Docker image archive і metadata для CD (лише успішний CI на `main`);
 - `dast-reports` — HTML, JSON та Markdown звіти OWASP ZAP;
-- `release-evidence` — результати перевірки та публікації CD.
+- `release-evidence` — результати CI-політики та публікації CD;
+- `release-dast-reports` — перевірені та очищені Full DAST-звіти CD, включно з рішенням gate.
 
 HTML звіт автономний і відкривається локально в браузері. Відсутність даних не означає успішну перевірку.
 

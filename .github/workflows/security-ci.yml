@@ -1,5 +1,4 @@
 name: Security CI
-run-name: ${{ github.event_name == 'workflow_dispatch' && 'Security Audit (report-only)' || 'Security CI (enforce)' }}
 
 on:
   pull_request:

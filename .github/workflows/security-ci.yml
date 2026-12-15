@@ -62,11 +62,13 @@ jobs:
           fi
           for name in configuration image; do
             if [ -s "reports/$name.json" ]; then
+              rm -f "reports/$name.html"
               docker run --rm -v "$PWD/reports:/reports" \
+                -v "$PWD/security/templates/trivy-html.tpl:/trivy-html.tpl:ro" \
                 ghcr.io/aquasecurity/trivy:0.76.2 convert \
-                --format template --template "@/usr/local/share/trivy/templates/html.tpl" \
+                --format template --template "@/trivy-html.tpl" \
                 --output "/reports/$name.html" "/reports/$name.json" \
-                || echo "::warning::Trivy HTML conversion failed for $name"
+                || { rm -f "reports/$name.html"; echo "::warning::Trivy HTML conversion failed for $name"; }
             fi
           done
 

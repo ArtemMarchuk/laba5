@@ -37,6 +37,9 @@ jobs:
           docker tag orderapi:ci "$image"
           docker push "$image"
           docker logout ghcr.io
+      - name: Generate visual security reports
+        if: always()
+        run: python3 security/report.py
       - name: Upload evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

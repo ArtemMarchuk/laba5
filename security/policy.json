@@ -10,5 +10,12 @@
     "image",
     "configuration",
     "sbom"
-  ]
+  ],
+  "dast": {
+    "enabled": true,
+    "block_on": [
+      "HIGH",
+      "MEDIUM"
+    ]
+  }
 }

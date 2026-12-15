@@ -36,6 +36,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test DAST gate implementation
+        run: python3 security/test_evaluate_dast.py
+
       - name: Prepare isolated DAST environment
         run: |
           set -euo pipefail
@@ -185,6 +188,11 @@ jobs:
           PY
           unset token
 
+      - name: Evaluate DAST security policy
+        id: gate
+        if: steps.reports.outcome == 'success' && steps.scan.outputs.scan_status != 'error'
+        run: python3 security/evaluate_dast.py
+
       - name: Add DAST result to GitHub Summary
         if: always()
         env:
@@ -220,7 +228,15 @@ jobs:
               echo "Reports unavailable or failed validation; no artifact published."
             fi
             echo ""
-            echo "DAST findings are currently informational and do not change the CI Security Gate. Business-logic authorization is covered by dedicated Pytest security tests."
+            if [ -s reports/dast/dast-gate.json ]; then
+              echo "## DAST Security Gate"
+              echo ""
+              jq -r '"- Mode: " + (.mode // "unknown"), "- Blocking risks: " + ((.block_on // []) | join(", ")), "- Policy findings: " + ((.policy_findings // 0) | tostring), "- Decision: " + (if .allowed then "ALLOWED" else "BLOCKED" end)' reports/dast/dast-gate.json
+            else
+              echo "DAST Security Gate: NOT EVALUATED"
+            fi
+            echo ""
+            echo "Baseline is passive; Full is active. DAST policy is separate from the CI gate and does not yet gate image publication. Business-logic authorization is covered by Pytest."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload ZAP reports
@@ -232,6 +248,7 @@ jobs:
             reports/dast/zap-api.html
             reports/dast/zap-api.json
             reports/dast/zap-api.md
+            reports/dast/dast-gate.json
           if-no-files-found: error
           retention-days: 14
 
